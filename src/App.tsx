@@ -738,20 +738,8 @@ export default function App() {
       }
     }).then((u) => { unlistenReleaseBroadcast = u; }).catch(() => {});
 
-    // Keyboard shortcuts & refresh policy:
-    // In development (DEV): hard refresh and refresh remain fully accessible for developer velocity.
-    // In production (PROD): hard refresh (Ctrl+F5, Ctrl+Shift+R) and refresh (F5, Ctrl+R) are strictly locked.
+    // Keyboard shortcuts:
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (import.meta.env.PROD) {
-        const isF5 = e.key === 'F5';
-        const isCtrlR = (e.ctrlKey || e.metaKey) && (e.key === 'r' || e.key === 'R');
-        if (isF5 || isCtrlR) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-      }
-
       if (e.key === 'Escape' && activeTabRef.current === 'transfer') {
         if (hasTransferErrorRef.current) {
           handleDismissError();
@@ -761,15 +749,7 @@ export default function App() {
       }
     };
 
-    const handleContextMenu = (e: MouseEvent) => {
-      // In production, lock default browser context menu to prevent manual browser reload
-      if (import.meta.env.PROD) {
-        e.preventDefault();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('contextmenu', handleContextMenu);
+    window.addEventListener('keydown', handleKeyDown);
 
     return () => {
       if (mountCheckTimer) clearTimeout(mountCheckTimer);
@@ -777,8 +757,7 @@ export default function App() {
       clearInterval(bgUpdateInterval);
       window.removeEventListener('focus', handleWindowFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('contextmenu', handleContextMenu);
+      window.removeEventListener('keydown', handleKeyDown);
       if (unlistenStats) unlistenStats();
       if (unlistenAutoPaste) unlistenAutoPaste();
       if (unlistenShowConsole) unlistenShowConsole();

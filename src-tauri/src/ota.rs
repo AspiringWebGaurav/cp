@@ -1192,21 +1192,30 @@ async fn handle_sse_message(app: &tauri::AppHandle, raw_msg: &str, current_ver: 
             let _ = app.emit("ota-release-broadcast", &manifest);
             crate::refresh_tray_menu(app);
 
-            if let Some(ref download_url) = manifest.url {
-                let sig = manifest.signature.clone();
-                let target_ver = manifest.version.clone();
-                let app_clone = app.clone();
-                let url_clone = download_url.clone();
+            // ScheduleMe 1:1 Parity: Never download in background while minimized in tray.
+            // Downloads strictly execute when UI window is open on screen.
+            let is_visible = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
 
-                tauri::async_runtime::spawn(async move {
-                    let _ = download_verify_and_stage_update(
-                        &app_clone,
-                        &url_clone,
-                        sig.as_deref(),
-                        &target_ver,
-                    )
-                    .await;
-                });
+            if is_visible {
+                if let Some(ref download_url) = manifest.url {
+                    let sig = manifest.signature.clone();
+                    let target_ver = manifest.version.clone();
+                    let app_clone = app.clone();
+                    let url_clone = download_url.clone();
+
+                    tauri::async_runtime::spawn(async move {
+                        let _ = download_verify_and_stage_update(
+                            &app_clone,
+                            &url_clone,
+                            sig.as_deref(),
+                            &target_ver,
+                        )
+                        .await;
+                    });
+                }
             }
         }
     }

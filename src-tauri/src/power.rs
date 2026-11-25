@@ -80,6 +80,24 @@ pub fn throttle_down_to_eco_idle() {
     }
 }
 
+/// Applies Windows EcoQoS (Power Throttling) and Below-Normal Priority on startup standby.
+#[cfg(target_os = "windows")]
+pub fn apply_autostart_eco_mode() {
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, SetPriorityClass,
+        };
+        let proc = GetCurrentProcess();
+        // BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+        SetPriorityClass(proc, 0x00004000);
+        set_power_throttling_state(proc, true);
+        trim_working_set_memory();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_autostart_eco_mode() {}
+
 #[cfg(not(target_os = "windows"))]
 pub fn boost_energy_for_transfer() {}
 

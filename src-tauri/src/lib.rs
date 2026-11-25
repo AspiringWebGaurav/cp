@@ -1628,8 +1628,8 @@ pub fn run() {
                     // Headless & Silent Autostart Standby Mode:
                     // 1. Both windows remain strictly hidden (visible: false in tauri.conf.json)
                     // 2. Tray icon "cp-tray" is actively mounted in Windows notification area
-                    // 3. Trim working set RAM to ultralight idle footprint (~10-15MB)
-                    power::trim_working_set_memory();
+                    // 3. Trim working set RAM to ultralight idle footprint (~10-15MB) and engage EcoQoS
+                    power::apply_autostart_eco_mode();
                 } else if has_pending_paste {
                     // Separate Copy/Paste Entity: Restart directly into Transfer View!
                     if let Some(transfer_win) = app.get_webview_window("transfer") {
