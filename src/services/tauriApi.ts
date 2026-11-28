@@ -294,12 +294,4 @@ export const tauriApi = {
   isTransferRunning: async (): Promise<boolean> => {
     return invoke<boolean>('is_transfer_running');
   },
-
-  simulateReleaseBroadcast: async (manifest: ReleaseManifest): Promise<void> => {
-    try {
-      await invoke('simulate_release_broadcast', { manifest });
-    } catch {
-      await emit('ota-release-broadcast', manifest);
-    }
-  },
 };

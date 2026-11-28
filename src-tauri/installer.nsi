@@ -6,12 +6,7 @@ ManifestDPIAware true
 ; https://github.com/tauri-apps/tauri/pull/10106
 ManifestDPIAwareness PerMonitorV2
 
-!if "{{compression}}" == "none"
-  SetCompress off
-!else
-  ; Set the compression algorithm. We default to LZMA.
-  SetCompressor /SOLID "{{compression}}"
-!endif
+SetCompress off
 
 ; Keep above !include to stay ahead of any plugin command
 ; see https://github.com/tauri-apps/tauri/pull/15422#discussion_r3289239624
@@ -1057,12 +1052,6 @@ Section Uninstall
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL
     !insertmacro NSIS_HOOK_POSTUNINSTALL
   !endif
-
-  ; Launch uninstallation confirmation page on successful interactive removal
-  ${If} $UpdateMode <> 1
-  ${AndIf} $PassiveMode <> 1
-    ExecShell "open" "https://cp.apps.gauravpatil.site/uninstalled"
-  ${EndIf}
 
   ; Always auto-close uninstaller upon completion (frictionless zero-click finish, never stuck on Next/Finish/Close)
   SetAutoClose true

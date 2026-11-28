@@ -9,7 +9,7 @@ pub mod remote_task;
 pub mod uninstall_listener;
 
 use hardware::{probe_system_info, record_completed_transfer, reset_real_stats, SystemInfo};
-use engine::{run_benchmark, BenchmarkResult, inspect_clipboard_files, ClipboardFileInfo};
+use engine::{inspect_clipboard_files, ClipboardFileInfo};
 use ota::{check_latest_release, ReleaseManifest};
 use std::path::PathBuf;
 use tauri::Manager;
@@ -61,13 +61,6 @@ fn reset_stats(app: tauri::AppHandle) -> SystemInfo {
     reset_real_stats();
     refresh_tray_menu(&app);
     probe_system_info()
-}
-
-#[tauri::command]
-fn run_transfer_benchmark(size_mb: u64) -> BenchmarkResult {
-    let result = run_benchmark(size_mb);
-    record_completed_transfer(result.bytes_copied);
-    result
 }
 
 fn create_task_tray_menu<M: tauri::Manager<R>, R: tauri::Runtime>(
@@ -997,12 +990,6 @@ async fn execute_auto_update(
 }
 
 #[tauri::command]
-fn simulate_release_broadcast(app: tauri::AppHandle, manifest: ReleaseManifest) -> Result<(), String> {
-    use tauri::Emitter;
-    app.emit("ota-release-broadcast", &manifest).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn verify_update_signature(
     container_bytes: Vec<u8>,
     signature: String,
@@ -1691,11 +1678,9 @@ pub fn run() {
             show_window,
             record_transfer,
             reset_stats,
-            run_transfer_benchmark,
             check_update,
             get_app_version,
             execute_auto_update,
-            simulate_release_broadcast,
             download_update_container,
             verify_update_signature,
             write_update_staging_file,
