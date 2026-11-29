@@ -90,6 +90,39 @@ export interface ReleaseManifest {
   };
 }
 
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'patching'
+  | 'ready'
+  | 'waiting_timer'
+  | 'queued'
+  | 'installing'
+  | 'restarting'
+  | 'up-to-date'
+  | 'error';
+
+export interface UpdateProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+  percentage: number;
+}
+
+export interface UpdateStatus {
+  state: UpdateState;
+  currentVersion: string;
+  targetVersion?: string;
+  manifest?: ReleaseManifest | null;
+  progress?: UpdateProgress;
+  errorMessage?: string;
+  stagedPath?: string;
+  isManualCheck?: boolean;
+  isSilentSync?: boolean;
+}
+
 export interface UpdateDownloadProgress {
   downloaded_bytes: number;
   total_bytes: number;

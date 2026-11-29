@@ -17,6 +17,7 @@
     "build:frontend": "tsc && vite build",
     "preview": "vite preview",
     "test": "cargo check --manifest-path src-tauri/Cargo.toml",
+    "test:e2e": "playwright test",
     "tauri": "tauri",
     "build:base": "npm run build && node scripts/upload-base.mjs",
     "upload:base": "node scripts/upload-base.mjs",
@@ -44,6 +45,7 @@
     "tailwindcss": "^4.3.4"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.0",
     "@tauri-apps/cli": "^2.12.4",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",

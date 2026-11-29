@@ -6,24 +6,19 @@ import { StatusGrid } from './components/StatusGrid';
 import { SettingsUninstallView } from './components/SettingsUninstallView';
 import { TransferView } from './components/TransferView';
 import { ConflictView } from './components/ConflictView';
-import { type UpdateUIState, type UpdateTriggerReason } from './components/UpdateView';
-import { tauriApi } from './services/tauriApi';
-import type { SystemInfo, ClipboardFileInfo, TransferState, ProgressUpdate, ReleaseManifest, UpdateDownloadProgress, ConflictAction, FileConflictInfo, TransferErrorEvent } from './types';
-
-function isNewerVersion(remote: string, current: string): boolean {
-  const parse = (v: string): number[] =>
-    v.replace(/^v+/, '').split('.').map((s) => parseInt(s, 10) || 0);
-  const r = parse(remote);
-  const c = parse(current);
-  const maxLen = Math.max(r.length, c.length);
-  for (let i = 0; i < maxLen; i++) {
-    const rv = r[i] || 0;
-    const cv = c[i] || 0;
-    if (rv > cv) return true;
-    if (rv < cv) return false;
-  }
-  return false;
-}
+import { tauriApi, isTauriRuntime } from './services/tauriApi';
+import { updateService } from './services/updateService';
+import { cleanVersion } from './utils/version';
+import type {
+  SystemInfo,
+  ClipboardFileInfo,
+  TransferState,
+  ProgressUpdate,
+  UpdateStatus,
+  ConflictAction,
+  FileConflictInfo,
+  TransferErrorEvent,
+} from './types';
 
 export default function App() {
   const [currentVersion, setCurrentVersion] = useState<string>(() => {
@@ -60,9 +55,10 @@ export default function App() {
 
   const applyVersionUpdate = (ver?: string | null) => {
     if (!ver) return;
-    const clean = ver.trim().replace(/^v/, '');
+    const clean = cleanVersion(ver);
     setCurrentVersion(clean);
     setSystemInfo((prev) => ({ ...prev, engineVersion: clean }));
+    updateService.setCurrentVersion(clean);
     if (typeof window !== 'undefined') {
       localStorage.setItem('cp_version', clean);
     }
@@ -117,7 +113,7 @@ export default function App() {
   // Strict Dual-Entity Persistence: Landing Console and Copy/Paste UI are independent entities.
   // When user is on TransferView, hard refresh strictly preserves TransferView with all transfer state.
   // When user is on Landing Console, hard refresh strictly preserves Landing Console.
-  const [activeTab, setActiveTab] = useState<'status' | 'transfer' | 'update' | 'conflict' | 'settings'>(() => {
+  const [activeTab, setActiveTab] = useState<'status' | 'transfer' | 'conflict' | 'settings'>(() => {
     if (isTransferWindow) {
       return 'transfer';
     }
@@ -126,7 +122,7 @@ export default function App() {
     }
     if (typeof window !== 'undefined') {
       const last = sessionStorage.getItem('cp_last_tab');
-      if (last === 'status' || last === 'transfer' || last === 'update') {
+      if (last === 'status' || last === 'transfer') {
         return last;
       }
     }
@@ -139,26 +135,14 @@ export default function App() {
   const conflictDecisionsRef = useRef<Record<string, ConflictAction>>({});
   const pendingPasteTargetRef = useRef<ClipboardFileInfo | null>(null);
 
-  // Update State Machine
-  const [updateManifest, setUpdateManifest] = useState<ReleaseManifest | null>(null);
-  const [updateState, setUpdateState] = useState<UpdateUIState>('ready');
-  const [updateReason, setUpdateReason] = useState<UpdateTriggerReason>('startup');
-  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
-  const [_updateError, setUpdateError] = useState<string | null>(null);
-  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  // Unified Update Status from updateService (Downex / GPN 1:1 Lifecycle)
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>(() => updateService.getStatus());
 
   // Synchronous State Refs to prevent stale closures in global event hooks
-  const updateManifestRef = useRef<ReleaseManifest | null>(null);
-  const updateStateRef = useRef<UpdateUIState>('ready');
-  const updateReasonRef = useRef<UpdateTriggerReason>('startup');
-  const isUpdatingInProgress = useRef(false);
-  const userDismissedUpdate = useRef(false);
-  const lastUpdateCheckTime = useRef(0);
-  const isCheckingUpdateRef = useRef(false);
-  const checkEpochRef = useRef(0);
   const isPastingInProgressRef = useRef(false);
   const lastPasteTimeRef = useRef(0);
-  const activeTabRef = useRef<'status' | 'transfer' | 'update' | 'conflict' | 'settings'>(activeTab);
+  const activeTabRef = useRef<'status' | 'transfer' | 'conflict' | 'settings'>(activeTab);
+  const transferBusyRef = useRef(false);
   const focusedTaskIdRef = useRef<string | null>(null);
   const hideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasTransferErrorRef = useRef(false);
@@ -176,6 +160,14 @@ export default function App() {
   };
 
   useEffect(() => {
+    updateService.setCurrentVersion(currentVersion);
+    const unsub = updateService.subscribe((next) => {
+      setUpdateStatus(next);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
     if (typeof window !== 'undefined') {
       sessionStorage.setItem('cp_last_tab', activeTab);
       if (activeTab === 'transfer' && transfer.source) {
@@ -190,52 +182,20 @@ export default function App() {
         sessionStorage.removeItem('cp_focused_task_id');
       }
     }
-    updateManifestRef.current = updateManifest;
-    updateStateRef.current = updateState;
-    updateReasonRef.current = updateReason;
     activeTabRef.current = activeTab;
     focusedTaskIdRef.current = focusedTaskId;
     hasTransferErrorRef.current = Boolean(transfer.error);
-  }, [updateManifest, updateState, updateReason, activeTab, focusedTaskId, transfer, activeTasks]);
+    transferBusyRef.current = Boolean(transfer.isActive || activeTasks.some((t) => t.isActive));
+  }, [activeTab, focusedTaskId, transfer, activeTasks]);
 
   useEffect(() => {
-    if (activeTab === 'transfer') {
+    if (activeTab === 'transfer' && isTauriRuntime()) {
       tauriApi.setUiMode('transfer').catch(() => {});
     }
   }, [activeTab]);
 
-  const handleStartUpdate = async (targetManifest?: ReleaseManifest) => {
-    let target = targetManifest || updateManifestRef.current;
-    if (!target || isUpdatingInProgress.current) return;
-    isUpdatingInProgress.current = true;
-    const isPendingPaste = updateReasonRef.current === 'copy';
-
-    // Fresh Pre-Flight Check: Ensure we download the absolute latest release published on GPHost
-    // (e.g. if owner pushed 0.0.3 after 0.0.2 was presented, immediately upgrade target to 0.0.3)
-    try {
-      const liveCheck = await tauriApi.checkUpdate(currentVersion);
-      if (liveCheck && liveCheck.version) {
-        target = liveCheck;
-        updateManifestRef.current = liveCheck;
-        setUpdateManifest(liveCheck);
-      }
-    } catch (_) {}
-
-    setUpdateState('downloading');
-    setUpdateError(null);
-    try {
-      await tauriApi.downloadAndInstallUpdate(target, isPendingPaste, activeTabRef.current);
-      setUpdateState('restarting');
-    } catch (err: any) {
-      console.error('Update failed:', err);
-      setUpdateError(err?.message || String(err));
-      setUpdateState('error');
-    } finally {
-      isUpdatingInProgress.current = false;
-    }
-  };
-
   const refreshTelemetry = async () => {
+    if (!isTauriRuntime()) return;
     try {
       const [info, ver] = await Promise.all([
         tauriApi.getSystemInfo().catch(() => null),
@@ -259,318 +219,178 @@ export default function App() {
     }
   };
 
-  const checkForUpdates = async (reason: UpdateTriggerReason = 'landing', _force = false) => {
-    // 1. Concurrency Lock: If already checking right now, avoid overlapping requests
-    if (isCheckingUpdateRef.current) {
-      return;
-    }
-
-    const now = Date.now();
-    // 2. Anti-spam debounce: prevent rapid accidental double-clicks within 500ms (unless force=true)
-    if (!_force && now - lastUpdateCheckTime.current < 500) {
-      return;
-    }
-
-    isCheckingUpdateRef.current = true;
-    lastUpdateCheckTime.current = now;
-    const epoch = ++checkEpochRef.current;
-
-    // Only show spinning "Checking..." badge in Header when on the landing page or on manual click
-    const showVisualFeedback = reason === 'landing' || reason === 'manual';
-    if (showVisualFeedback) {
-      setIsCheckingUpdate(true);
-    }
-    const checkStartTime = Date.now();
-
-    try {
-      const ver = await tauriApi.getAppVersion().catch(() => currentVersion);
-      if (checkEpochRef.current !== epoch) return;
-      if (ver) {
-        applyVersionUpdate(ver);
-      }
-
-      // Max 8.0s timeout race so it can NEVER get stuck or hang indefinitely
-      const checkPromise = tauriApi.checkUpdate(ver);
-      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000));
-      const manifest = await Promise.race([checkPromise, timeoutPromise]).catch(() => null);
-
-      if (checkEpochRef.current !== epoch) return;
-
-      // Clean 380ms visual spin for smooth, polished visual confirmation
-      if (showVisualFeedback) {
-        const elapsed = Date.now() - checkStartTime;
-        if (elapsed < 380) {
-          await new Promise((r) => setTimeout(r, 380 - elapsed));
-        }
-      }
-
-      if (checkEpochRef.current !== epoch) return;
-
-      const cleanVer = (ver || currentVersion).replace(/^v+/, '');
-      const remoteVer = manifest?.version?.replace(/^v+/, '');
-
-      // Robust Guard: Update is ONLY triggered if remote version is strictly newer semver than current
-      const hasNewer = Boolean(remoteVer && remoteVer !== cleanVer && isNewerVersion(remoteVer, cleanVer));
-
-      if (manifest && manifest.version && hasNewer) {
-        updateManifestRef.current = manifest;
-
-        // If triggered by Landing UI or manual check (user is opening/viewing the UI)
-        if (reason === 'landing' || reason === 'manual') {
-          // CRITICAL GUARD: If ANY file transfer is actively in progress, DO NOT apply or restart!
-          const isBusy = transfer.isActive || activeTasks.some((t) => t.isActive);
-          const isEngineBusy = await tauriApi.isTransferRunning().catch(() => false);
-          if (isBusy || isEngineBusy) {
-            console.log('[CP Update] File transfer actively in progress. Update safely deferred.');
-            setUpdateManifest(manifest);
-            setUpdateReason(reason);
-            setUpdateState('ready');
-            return;
-          }
-
-          setUpdateManifest(manifest);
-          setUpdateReason(reason);
-
-          // Evaluate if staged binary is already ready on disk
-          const staged = await tauriApi.checkStagedUpdate(manifest.version);
-          if (staged) {
-            setUpdateState('restarting');
-            try {
-              await tauriApi.applyInProcessUpdate(staged, manifest.version, 'status', false);
-              return;
-            } catch (e) {
-              console.warn('[CP] Staged update apply error, fallback to full update:', e);
-            }
-          }
-
-          // Not yet staged: initiate download & staging in UI
-          setUpdateState('downloading');
-          if (!isUpdatingInProgress.current) {
-            handleStartUpdate(manifest);
-          }
-        } else {
-          // In background / tray: quiet staging only, NEVER activate, install or restart!
-          tauriApi.stageUpdateInBackground(manifest).catch(() => {});
-        }
-      } else {
-        // Current version is already up to date (or remote is older/same): show current version and settle!
-        updateManifestRef.current = null;
-        updateStateRef.current = 'ready';
-        setUpdateManifest(null);
-        setUpdateState('ready');
-      }
-    } catch (err: any) {
-      console.warn('Update check note:', err);
-      if (checkEpochRef.current === epoch) {
-        if (showVisualFeedback) {
-          const elapsed = Date.now() - checkStartTime;
-          if (elapsed < 380) {
-            await new Promise((r) => setTimeout(r, 380 - elapsed));
-          }
-        }
-        setUpdateManifest(null);
-        setUpdateState('ready');
-      }
-    } finally {
-      if (checkEpochRef.current === epoch) {
-        isCheckingUpdateRef.current = false;
-        if (showVisualFeedback) {
-          setIsCheckingUpdate(false);
-        }
-      }
-    }
-  };
-
   useEffect(() => {
-    // Notify native host that React has mounted and painted the DOM (eliminates white flash on launch)
-    tauriApi.notifyAppReady().catch(() => {});
+    updateService.setTransferBusyChecker(() => transferBusyRef.current);
 
-    // Initial hardware probe on mount
+    if (isTauriRuntime()) {
+      tauriApi.notifyAppReady().catch(() => {});
+    }
+
     refreshTelemetry();
-    let mountCheckTimer: any = null;
+    let mountCheckTimer: ReturnType<typeof setTimeout> | null = null;
     if (activeTabRef.current === 'status') {
-      tauriApi.setUiMode('landing').catch(() => {});
-      // Robust Landing Boot: Ensure update check triggers reliably whenever landing console mounts and is visible
-      mountCheckTimer = setTimeout(async () => {
-        const isVisible = await tauriApi.isMainWindowVisible().catch(() => false);
-        if (isVisible) {
-          checkForUpdates('landing', true);
-        } else {
-          checkForUpdates('startup', false);
+      if (isTauriRuntime()) {
+        tauriApi.setUiMode('landing').catch(() => {});
+      }
+      // Strictly UI-Open Only Boot Check (Downex / GPN 1:1):
+      // Fires only when Landing UI is visibly open on screen; zero network calls in hidden tray standby.
+      mountCheckTimer = setTimeout(() => {
+        if (document.visibilityState === 'visible') {
+          void updateService.checkForUpdates(true);
         }
-      }, 150);
-    } else if (activeTabRef.current === 'transfer') {
+      }, 1200);
+    } else if (activeTabRef.current === 'transfer' && isTauriRuntime()) {
       tauriApi.setUiMode('transfer').catch(() => {});
     }
 
-    // Polling interval for live hardware & transfer telemetry (4 seconds, ONLY when console window is actively visible)
-    // When hidden in system tray: zero polling, zero wakeups, near-zero CPU and battery consumption
+    // Live hardware telemetry refresh every 4s ONLY while Landing window is visible
     const interval = setInterval(async () => {
+      if (!isTauriRuntime()) return;
       const isVisible = await tauriApi.isMainWindowVisible().catch(() => false);
       if (isVisible && activeTabRef.current === 'status') {
         refreshTelemetry();
       }
     }, 4000);
 
-    // Periodic update check: every 60s when console is visible on screen, quiet staging when quiet in tray
-    const bgUpdateInterval = setInterval(async () => {
-      const isVisible = await tauriApi.isMainWindowVisible().catch(() => false);
-      if (isVisible && activeTabRef.current === 'status') {
-        const now = Date.now();
-        if (now - lastUpdateCheckTime.current > 45000) {
-          checkForUpdates('landing', true);
-        }
-      } else {
-        checkForUpdates('startup', false);
-      }
-    }, 60000);
+    // Restore post-update lifecycle & pending clipboard state in Tauri runtime
+    if (isTauriRuntime()) {
+      tauriApi.restoreLifecycleState()
+        .then(async (lifecycle) => {
+          if (lifecycle) {
+            if (lifecycle.current_version) {
+              applyVersionUpdate(lifecycle.current_version);
+            }
+            if (lifecycle.was_updated) {
+              sessionStorage.removeItem('cp_active_tasks');
+              sessionStorage.removeItem('cp_active_transfer');
+              sessionStorage.removeItem('cp_focused_task_id');
+              setActiveTasks([]);
 
-    // Enterprise Automated Lifecycle & Clipboard State Restoration
-    tauriApi.restoreLifecycleState()
-      .then(async (lifecycle) => {
-        if (lifecycle) {
-          if (lifecycle.current_version) {
-            applyVersionUpdate(lifecycle.current_version);
-          }
-          if (lifecycle.was_updated) {
-            console.log(`[Lifecycle] Successfully updated from ${lifecycle.previous_version} to ${lifecycle.current_version}`);
-            setUpdateManifest(null);
-            setUpdateState('ready');
-
-            // CRITICAL: Wipe stale pre-restart tasks so pre-restart and post-restart tasks are NEVER duplicated!
-            sessionStorage.removeItem('cp_active_tasks');
-            sessionStorage.removeItem('cp_active_transfer');
-            sessionStorage.removeItem('cp_focused_task_id');
-            setActiveTasks([]);
-
-            if (lifecycle.has_pending_paste) {
-              if (!isLandingWindow) {
-                const clip = lifecycle.clipboard_files || (await tauriApi.getClipboardFiles().catch(() => null));
-                if (clip && clip.filePaths && clip.filePaths.length > 0) {
-                  setClipboardFiles(clip);
-                  flushSync(() => {
-                    setActiveTab('transfer');
-                  });
-                  handlePasteWithCP(clip, true);
+              if (lifecycle.has_pending_paste) {
+                if (!isLandingWindow) {
+                  const clip = lifecycle.clipboard_files || (await tauriApi.getClipboardFiles().catch(() => null));
+                  if (clip && clip.filePaths && clip.filePaths.length > 0) {
+                    setClipboardFiles(clip);
+                    flushSync(() => {
+                      setActiveTab('transfer');
+                    });
+                    handlePasteWithCP(clip);
+                  }
                 }
+              } else if (!isTransferWindow && (lifecycle.restored_tab === 'status' || activeTabRef.current === 'status')) {
+                setActiveTab('status');
+                tauriApi.setUiMode('landing').catch(() => {});
               }
-              // If isLandingWindow, remain completely silent so transfer window executes cleanly
-            } else if (!isTransferWindow && (lifecycle.restored_tab === 'status' || activeTabRef.current === 'status')) {
-              setActiveTab('status');
-              tauriApi.setUiMode('landing').catch(() => {});
-            }
 
-            if (lifecycle.is_base_reset || (lifecycle.was_updated && lifecycle.current_version === '0.0.1')) {
-              // Owner reset to base executed: automatically probe and pull clean latest release!
-              console.log('[Lifecycle] Reset to base complete. Probing latest release...');
-              checkForUpdates('startup', true);
+              if (lifecycle.is_base_reset && document.visibilityState === 'visible') {
+                void updateService.checkForUpdates(true, { force: true });
+              }
             }
           }
-        }
-      })
-      .catch((e) => console.warn('Lifecycle restoration note:', e));
+        })
+        .catch((e) => console.warn('Lifecycle restoration note:', e));
+    }
 
     let unlistenStats: (() => void) | undefined;
-    listen('stats-reset', () => {
-      refreshTelemetry();
-    }).then((u) => { unlistenStats = u; }).catch(() => {});
-
     let unlistenAutoPaste: (() => void) | undefined;
-    if (!isLandingWindow) {
-      listen('trigger-auto-paste', async () => {
-        try {
-          clearHideTimeout();
-          const now = Date.now();
-          if (now - lastPasteTimeRef.current < 250) {
-            return;
-          }
-
-          // Fast-path version sync on paste so TransferView Header is 100% accurate
-          tauriApi.getAppVersion().then((v) => {
-            if (v) applyVersionUpdate(v);
-          }).catch(() => {});
-
-          const clip = await tauriApi.getClipboardFiles();
-          if (clip && clip.filePaths && clip.filePaths.length > 0) {
-            setClipboardFiles(clip);
-            handlePasteWithCP(clip);
-          }
-        } catch (e) {
-          console.error('Auto paste failed:', e);
-        }
-      }).then((u) => { unlistenAutoPaste = u; }).catch(() => {});
-    }
-
-    // Event-Based: Whenever landing console window is opened from tray or explicit user trigger
     let unlistenShowConsole: (() => void) | undefined;
-    if (!isTransferWindow) {
-      listen('show-console', async () => {
-        // Guard: Never interrupt an active in-flight transfer
-        if (activeTabRef.current === 'transfer' && isPastingInProgressRef.current && transfer.isActive) {
-          return;
-        }
-        flushSync(() => {
-          setActiveTab('status');
-        });
-        tauriApi.setUiMode('landing').catch(() => {});
-        // 1. Fresh telemetry probe
-        refreshTelemetry();
-        // 2. Each time user clicks CP tray icon and opens UI, run 1 fresh check
-        checkForUpdates('landing', true);
-      }).then((u) => { unlistenShowConsole = u; }).catch(() => {});
-    }
-
-    // Explicit User Action: Check for Updates triggered from System Tray Menu
     let unlistenTriggerCheck: (() => void) | undefined;
-    if (!isTransferWindow) {
-      listen('trigger-update-check', async () => {
-        flushSync(() => {
-          setActiveTab('status');
-        });
-        tauriApi.setUiMode('landing').catch(() => {});
-        refreshTelemetry();
-        checkForUpdates('manual', false);
-      }).then((u) => { unlistenTriggerCheck = u; }).catch(() => {});
-    }
-
-    // Refresh local telemetry & check updates on window focus (throttled to 30s)
-    const handleWindowFocus = () => {
-      if (activeTabRef.current === 'status') {
-        refreshTelemetry();
-        const now = Date.now();
-        if (now - lastUpdateCheckTime.current > 30000) {
-          checkForUpdates('landing', false);
-        }
-      }
-    };
-    window.addEventListener('focus', handleWindowFocus);
-
-    // Dynamic power, working set memory optimization & update verification on visibility changes
-    const handleVisibilityChange = async () => {
-      const isVisible = await tauriApi.isMainWindowVisible().catch(() => false);
-      if (isVisible) {
-        if (activeTabRef.current === 'status') {
-          refreshTelemetry();
-          // Regularly check for updates when landing page is un-hidden / revealed (throttled to 15s)
-          const now = Date.now();
-          if (now - lastUpdateCheckTime.current > 15000) {
-            checkForUpdates('landing', true);
-          }
-        }
-      } else {
-        // Window hidden in tray: trim process memory footprint immediately
-        tauriApi.trimMemory().catch(() => {});
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
     let unlistenProgress: (() => void) | undefined;
     let unlistenTransferError: (() => void) | undefined;
     let unlistenFocusTask: (() => void) | undefined;
     let unlistenTaskCancelled: (() => void) | undefined;
     let unlistenTaskPaused: (() => void) | undefined;
 
-    if (!isLandingWindow) {
+    if (isTauriRuntime()) {
+      listen('stats-reset', () => {
+        refreshTelemetry();
+      }).then((u) => { unlistenStats = u; }).catch(() => {});
+
+      if (!isLandingWindow) {
+        listen('trigger-auto-paste', async () => {
+          try {
+            clearHideTimeout();
+            const now = Date.now();
+            if (now - lastPasteTimeRef.current < 250) {
+              return;
+            }
+
+            tauriApi.getAppVersion().then((v) => {
+              if (v) applyVersionUpdate(v);
+            }).catch(() => {});
+
+            const clip = await tauriApi.getClipboardFiles();
+            if (clip && clip.filePaths && clip.filePaths.length > 0) {
+              setClipboardFiles(clip);
+              handlePasteWithCP(clip);
+            }
+          } catch (e) {
+            console.error('Auto paste failed:', e);
+          }
+        }).then((u) => { unlistenAutoPaste = u; }).catch(() => {});
+      }
+
+      if (!isTransferWindow) {
+        listen('show-console', async () => {
+          if (activeTabRef.current === 'transfer' && isPastingInProgressRef.current && transfer.isActive) {
+            return;
+          }
+          flushSync(() => {
+            setActiveTab('status');
+          });
+          tauriApi.setUiMode('landing').catch(() => {});
+          refreshTelemetry();
+          void updateService.checkForUpdates(true, { force: true });
+        }).then((u) => { unlistenShowConsole = u; }).catch(() => {});
+
+        listen('trigger-update-check', async () => {
+          flushSync(() => {
+            setActiveTab('status');
+          });
+          tauriApi.setUiMode('landing').catch(() => {});
+          refreshTelemetry();
+          void updateService.checkForUpdates(false);
+        }).then((u) => { unlistenTriggerCheck = u; }).catch(() => {});
+      }
+    }
+
+    // Event-based UI-open / focus / reconnect update triggers (strictly zero work when hidden)
+    const handleWindowFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (activeTabRef.current === 'status' || activeTabRef.current === 'settings') {
+        refreshTelemetry();
+        void updateService.checkForUpdates(true);
+      }
+    };
+    window.addEventListener('focus', handleWindowFocus);
+
+    const handleOnline = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (activeTabRef.current === 'status' || activeTabRef.current === 'settings') {
+        void updateService.checkForUpdates(true);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+
+    const handleVisibilityChange = async () => {
+      if (document.visibilityState !== 'visible') {
+        if (isTauriRuntime()) {
+          tauriApi.trimMemory().catch(() => {});
+        }
+        return;
+      }
+      if (isTauriRuntime()) {
+        const isVisible = await tauriApi.isMainWindowVisible().catch(() => false);
+        if (!isVisible) return;
+      }
+      if (activeTabRef.current === 'status' || activeTabRef.current === 'settings') {
+        refreshTelemetry();
+        void updateService.checkForUpdates(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    if (isTauriRuntime() && !isLandingWindow) {
       listen<ProgressUpdate>('transfer-progress', (event) => {
         const data = event.payload;
         const taskId = data.taskId;
@@ -705,40 +525,6 @@ export default function App() {
       }).then((u) => { unlistenTaskPaused = u; }).catch(() => {});
     }
 
-    // Listen to real-time update download progress events from Rust
-    let unlistenUpdateProgress: (() => void) | undefined;
-    listen<UpdateDownloadProgress>('update-download-progress', (event) => {
-      const data = event.payload;
-      // Only reflect download progress in UI if window is actively visible
-      if (document.visibilityState === 'visible' && activeTabRef.current === 'status') {
-        setUpdateProgress(data);
-        if (data.stage === 'downloading') {
-          setUpdateState('downloading');
-        } else if (data.stage === 'verifying') {
-          setUpdateState('verifying');
-        } else if (data.stage === 'ready') {
-          setUpdateState('ready');
-        }
-      }
-    }).then((u) => { unlistenUpdateProgress = u; }).catch(() => {});
-
-    // Listen to real-time server push release broadcast from Rust (SSE stream)
-    let unlistenReleaseBroadcast: (() => void) | undefined;
-    listen<ReleaseManifest>('ota-release-broadcast', async (event) => {
-      const manifest = event.payload;
-      if (manifest && manifest.version) {
-        updateManifestRef.current = manifest;
-        // In background: Rust already stages the update binary silently to disk.
-        // DO NOT install, DO NOT restart, DO NOT show surprise UI while in tray.
-        const isVisible = await tauriApi.isMainWindowVisible().catch(() => false);
-        if (isVisible && activeTabRef.current === 'status') {
-          setUpdateManifest(manifest);
-          setUpdateReason('push_broadcast');
-        }
-      }
-    }).then((u) => { unlistenReleaseBroadcast = u; }).catch(() => {});
-
-    // Keyboard shortcuts:
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && activeTabRef.current === 'transfer') {
         if (hasTransferErrorRef.current) {
@@ -752,10 +538,11 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
 
     return () => {
+      updateService.setTransferBusyChecker(null);
       if (mountCheckTimer) clearTimeout(mountCheckTimer);
       clearInterval(interval);
-      clearInterval(bgUpdateInterval);
       window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('keydown', handleKeyDown);
       if (unlistenStats) unlistenStats();
@@ -767,8 +554,6 @@ export default function App() {
       if (unlistenFocusTask) unlistenFocusTask();
       if (unlistenTaskCancelled) unlistenTaskCancelled();
       if (unlistenTaskPaused) unlistenTaskPaused();
-      if (unlistenUpdateProgress) unlistenUpdateProgress();
-      if (unlistenReleaseBroadcast) unlistenReleaseBroadcast();
     };
   }, []);
 
@@ -830,7 +615,6 @@ export default function App() {
   const startActualTransfer = async (
     target: ClipboardFileInfo,
     conflictDecisions: Record<string, ConflictAction>,
-    _skipUpdateCheck = false,
     startIndex = 0
   ) => {
     // Transactional State Reset: Ensure clean slate for transfer execution
@@ -895,10 +679,6 @@ export default function App() {
 
     try {
       for (let i = startIndex; i < target.filePaths.length; i++) {
-        if (isUpdatingInProgress.current) {
-          break;
-        }
-
         const src = target.filePaths[i];
         const action = conflictDecisions[src] || 'keep_both';
         if (action === 'skip') {
@@ -937,10 +717,8 @@ export default function App() {
         }
       }
 
-      if (!isUpdatingInProgress.current) {
-        lastTransferRequestRef.current = null;
-        handleTaskCompletedOrCancelled(taskId);
-      }
+      lastTransferRequestRef.current = null;
+      handleTaskCompletedOrCancelled(taskId);
     } catch (err: any) {
       const errorMessage =
         typeof err === 'string'
@@ -948,10 +726,8 @@ export default function App() {
           : err?.message || String(err || 'Unexpected transfer error');
       const isCancelled = errorMessage.toLowerCase().includes('cancel');
       if (isCancelled) {
-        if (!isUpdatingInProgress.current) {
-          handleTaskCompletedOrCancelled(taskId, true);
-        }
-      } else if (!isUpdatingInProgress.current) {
+        handleTaskCompletedOrCancelled(taskId, true);
+      } else {
         console.error('Transfer failed:', errorMessage);
         clearHideTimeout();
         hasTransferErrorRef.current = true;
@@ -982,7 +758,7 @@ export default function App() {
     if (!req) return;
     hasTransferErrorRef.current = false;
     lastPasteTimeRef.current = 0;
-    startActualTransfer(req.target, req.conflictDecisions, true, req.startIndex);
+    startActualTransfer(req.target, req.conflictDecisions, req.startIndex);
   };
 
   const handleDismissError = async () => {
@@ -1039,7 +815,7 @@ export default function App() {
     }
   };
 
-  const handlePasteWithCP = async (info?: ClipboardFileInfo, skipUpdateCheck = false) => {
+  const handlePasteWithCP = async (info?: ClipboardFileInfo) => {
     clearHideTimeout();
     const now = Date.now();
     if (now - lastPasteTimeRef.current < 250) {
@@ -1055,108 +831,6 @@ export default function App() {
     }
 
     const destDir = target.activeExplorerPath || 'C:\\';
-
-    // Pre-Paste Update Verification Pipeline:
-    // When user copy/pastes and no transfer operations are actively running:
-    // Check if an update is available or staged.
-    // If yes: open UI holding state, save pending paste, apply update, and restart into updated version!
-    if (!skipUpdateCheck && !isUpdatingInProgress.current) {
-      const isBusy = transfer.isActive || activeTasks.some((t) => t.isActive);
-      const isEngineBusy = await tauriApi.isTransferRunning().catch(() => false);
-
-      if (!isBusy && !isEngineBusy) {
-        try {
-          const liveVer = await tauriApi.getAppVersion().catch(() => currentVersion);
-
-          // 1. Check if an update binary is already staged on disk
-          let staged = await tauriApi.checkAnyStagedUpdate().catch(() => null);
-          let targetManifest: ReleaseManifest | null = null;
-
-          // 2. If not staged yet, check GPHost with a 1.5-second timeout
-          if (!staged) {
-            const manifestPromise = tauriApi.checkUpdate(liveVer);
-            const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500));
-            targetManifest = await Promise.race([manifestPromise, timeoutPromise]);
-          }
-
-          const hasNewer = staged
-            ? isNewerVersion(staged.version, liveVer)
-            : Boolean(targetManifest?.version && isNewerVersion(targetManifest.version, liveVer));
-
-          if (hasNewer) {
-            const newerVer = staged?.version || targetManifest?.version || 'new';
-
-            // OPEN UI IMMEDIATELY so user dynamically sees CP holding for update
-            flushSync(() => {
-              setActiveTab('transfer');
-              setTransfer({
-                taskId: 'update-restart',
-                isActive: true,
-                isPaused: false,
-                isCut: target.isCut,
-                source: target.filePaths[0] || '',
-                destination: destDir,
-                currentFile: target.primaryName,
-                progress: 35,
-                speed: 'HOLDING FOR UPDATE',
-                bytesTransferred: '',
-                totalBytes: target.formattedSize,
-                eta: `Updating to v${newerVer}...`,
-                error: null,
-              });
-            });
-            tauriApi.setUiMode('transfer').catch(() => {});
-            await tauriApi.showTransferWindow().catch(() => {});
-
-            // If not yet staged, download and stage it now
-            if (!staged && targetManifest) {
-              const stagedPath = await Promise.race([
-                tauriApi.stageUpdateInBackground(targetManifest),
-                new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
-              ]);
-              if (stagedPath) {
-                staged = { version: targetManifest.version, path: stagedPath };
-              }
-            }
-
-            if (staged && staged.path && staged.version) {
-              const finalStaged = staged;
-              isUpdatingInProgress.current = true;
-
-              // Comfortable visual pacing: advance progress bar and hold state
-              setTransfer((p) => ({
-                ...p,
-                progress: 68,
-                speed: 'HOLDING FOR UPDATE',
-                eta: `Applying v${finalStaged.version}...`,
-              }));
-              await new Promise((r) => setTimeout(r, 700));
-
-              // Save pending paste target explicitly in memory/disk
-              await tauriApi.savePendingPaste(target);
-
-              // Update card to indicate restart
-              setTransfer((p) => ({
-                ...p,
-                speed: 'RESTARTING ENGINE',
-                eta: `Launching v${finalStaged.version}...`,
-                progress: 100,
-              }));
-
-              // Comfortable visual pause (850ms) for clean and readable transition
-              await new Promise((r) => setTimeout(r, 850));
-
-              // In-process swap & detached restart with --auto-paste
-              await tauriApi.applyInProcessUpdate(finalStaged.path, finalStaged.version, 'transfer', true);
-              isPastingInProgressRef.current = false;
-              return;
-            }
-          }
-        } catch (updateErr) {
-          console.warn('[Pre-Paste Update Check] Proceeding with paste:', updateErr);
-        }
-      }
-    }
 
     // 1. Conflict Detection: check if any of the target files already exist in destination
     try {
@@ -1186,7 +860,7 @@ export default function App() {
     }
 
     // 2. Zero conflict: start direct high-speed transfer immediately
-    startActualTransfer(target, {}, skipUpdateCheck);
+    startActualTransfer(target, {});
   };
 
   const handleTogglePause = async () => {
@@ -1234,25 +908,21 @@ export default function App() {
     await tauriApi.minimizeWindow().catch(() => {});
   };
 
+  const showAppVersionBar = !isTransferWindow && activeTab !== 'transfer' && activeTab !== 'conflict';
+
   return (
     <div className="w-full h-full bg-white text-zinc-900 select-none flex flex-col justify-between px-3.5 pt-3 pb-3 text-[12px] font-sans antialiased overflow-hidden">
-      {/* 1. Header Lockup */}
-      <Header 
-        currentVersion={currentVersion}
-        hasUpdate={Boolean(updateManifest && updateState !== 'ready')}
-        targetVersion={updateManifest?.version}
-        isChecking={isCheckingUpdate}
-        isUpdating={isUpdatingInProgress.current || updateState === 'downloading' || updateState === 'verifying' || updateState === 'restarting'}
-        updateStage={updateProgress?.stage || (updateState as string)}
-        updateProgressPct={updateProgress?.percentage || 0}
-        onCheckUpdate={() => {
-          userDismissedUpdate.current = false;
-          checkForUpdates('manual', true);
-        }}
+      {/* 1. Header Lockup (Dedicated CP Header + App Version Left of Settings Gear) */}
+      <Header
+        updateStatus={showAppVersionBar ? updateStatus : undefined}
         isSettingsOpen={activeTab === 'settings'}
-        onToggleSettings={() => {
-          setActiveTab((prev) => (prev === 'settings' ? 'status' : 'settings'));
-        }}
+        onToggleSettings={
+          showAppVersionBar
+            ? () => {
+                setActiveTab((prev) => (prev === 'settings' ? 'status' : 'settings'));
+              }
+            : undefined
+        }
       />
 
       {/* 2. Middle Content Area (Clean, cohesive structure without awkward voids) */}

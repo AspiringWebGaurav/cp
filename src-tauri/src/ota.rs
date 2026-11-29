@@ -316,6 +316,7 @@ async fn check_latest_release_inner(current_version: &str) -> Result<Option<Rele
     }
 
     let client = get_ota_client();
+    let mut saw_http_response = false;
 
     for url in candidate_urls {
         let req = client
@@ -332,7 +333,14 @@ async fn check_latest_release_inner(current_version: &str) -> Result<Option<Rele
         let send_res = tokio::time::timeout(std::time::Duration::from_millis(4000), req.send()).await;
 
         let res = match send_res {
-            Ok(Ok(r)) if r.status().is_success() => r,
+            Ok(Ok(r)) => {
+                saw_http_response = true;
+                if r.status().is_success() {
+                    r
+                } else {
+                    continue;
+                }
+            }
             _ => continue, // Try next fallback layer
         };
 
@@ -426,7 +434,12 @@ async fn check_latest_release_inner(current_version: &str) -> Result<Option<Rele
         }
     }
 
-    // All fallback layers exhausted or offline: gracefully return Ok(None)
+    // If no HTTP server responded (offline/timeout across all layers), bubble error so manual checks report FAILED cleanly
+    if !saw_http_response {
+        return Err("Unable to reach update server".to_string());
+    }
+
+    // All reachable layers checked with no newer version available
     Ok(None)
 }
 
@@ -608,6 +621,38 @@ pub async fn download_binary_container(
     Ok(buffer)
 }
 
+fn graceful_teardown_and_exit(app: AppHandle) {
+    // 1. Authorize exit & release single-instance mutex BEFORE tearing down windows
+    // so spawned child processes or restart supervisors never contend on mutex ownership.
+    crate::resilience::authorize_explicit_exit();
+    crate::resilience::release_single_instance_mutex();
+
+    // 2. Perform teardown off the active IPC invoke call stack so:
+    // - invoke responses flush cleanly without broken-pipe frontend errors
+    // - all WebView2 child HWNDs finish WM_CLOSE / WM_NCDESTROY on the main thread
+    //   before app.exit(0) unwinds (eliminates Chromium Error = 1412 on Chrome_WidgetWin_0).
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let app_close = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = app_close.remove_tray_by_id("cp-tray");
+            for (_label, window) in app_close.webview_windows() {
+                let _ = window.hide();
+                let _ = window.close();
+            }
+        });
+
+        // Give WebView2 / Chromium enough time to close child windows and unregister Chrome_WidgetWin_0
+        std::thread::sleep(std::time::Duration::from_millis(240));
+        app.exit(0);
+
+        // Failsafe watchdog if event loop does not unwind cleanly
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        std::process::exit(0);
+    });
+}
+
 pub fn apply_update_and_restart(
     app: AppHandle,
     staged_path: PathBuf,
@@ -648,6 +693,7 @@ pub fn apply_update_and_restart(
         || current_exe.to_string_lossy().to_lowercase().contains("target\\debug")
         || current_exe.to_string_lossy().to_lowercase().contains("target/debug")
         || std::env::var("TAURI_ENV_DEBUG").is_ok();
+    let should_show_ui_on_restart = !pending_paste && active_tab.as_deref() != Some("transfer");
 
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         let cp_dir = PathBuf::from(&local_app_data).join("CP");
@@ -673,13 +719,16 @@ pub fn apply_update_and_restart(
     };
     persist_lifecycle_state(&lifecycle);
 
-    // Development Environment: Perform clean process exit so dev.mjs auto-restart supervisor spawns the updated app!
+    // Development Environment: Perform graceful teardown so dev.mjs supervisor restarts with UI visible!
     if is_dev {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             let cp_dir = PathBuf::from(&local_app_data).join("CP");
             let _ = std::fs::create_dir_all(&cp_dir);
             let _ = std::fs::write(cp_dir.join("installed_version.txt"), target_version.trim().trim_start_matches('v').as_bytes());
             let _ = std::fs::write(cp_dir.join("update_restart.flag"), target_version.as_bytes());
+            if should_show_ui_on_restart {
+                let _ = std::fs::write(cp_dir.join("post_update_show.flag"), b"1");
+            }
             if pending_paste {
                 let _ = std::fs::write(cp_dir.join("pending_paste.flag"), b"1");
             }
@@ -706,18 +755,8 @@ pub fn apply_update_and_restart(
             target_version
         );
 
-        // Authorize exit in supervisor so it doesn't trigger crash handler
-        crate::resilience::authorize_explicit_exit();
-        crate::resilience::release_single_instance_mutex();
-
-        // Close all windows cleanly
-        for (_label, window) in app.webview_windows() {
-            let _ = window.destroy();
-        }
-
-        // Clean process teardown: exit current process so dev.mjs catches close and restarts fresh!
-        app.exit(0);
-        std::process::exit(0);
+        graceful_teardown_and_exit(app);
+        return Ok(());
     }
 
     // 1. Clean previous .old and .new if exist
@@ -784,11 +823,14 @@ pub fn apply_update_and_restart(
     restarting_lifecycle.state = "RESTARTING".to_string();
     persist_lifecycle_state(&restarting_lifecycle);
 
-    // 4. Persist installed version marker and pending paste lifecycle flag in LocalAppData
+    // 4. Persist installed version marker and post-update presentation flags in LocalAppData
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         let ver_dir = PathBuf::from(local_app_data).join("CP");
         let _ = std::fs::create_dir_all(&ver_dir);
         let _ = std::fs::write(ver_dir.join("installed_version.txt"), target_version.trim().trim_start_matches('v').as_bytes());
+        if should_show_ui_on_restart {
+            let _ = std::fs::write(ver_dir.join("post_update_show.flag"), b"1");
+        }
         if pending_paste {
             let _ = std::fs::write(ver_dir.join("pending_paste.flag"), b"1");
         }
@@ -800,13 +842,11 @@ pub fn apply_update_and_restart(
     // Synchronize Windows Startup autostart entry
     crate::autostart::sync_autostart_on_boot();
 
-    // 5. Authorize exit in supervisor so Tauri and supervisor do not block application teardown
+    // 5. Authorize exit & release single-instance mutex BEFORE spawning updated child process
     crate::resilience::authorize_explicit_exit();
-
-    // 6. Release single-instance mutex kernel handle before spawning child
     crate::resilience::release_single_instance_mutex();
 
-    // 7. Spawn updated native Win32 binary directly with DETACHED_PROCESS
+    // 6. Spawn updated native Win32 binary directly with DETACHED_PROCESS
     // Zero PowerShell, Zero cmd.exe, Zero Terminal Flash!
     {
         let mut cmd = std::process::Command::new(&current_exe);
@@ -814,14 +854,8 @@ pub fn apply_update_and_restart(
         cmd.arg("--restarted");
         if pending_paste {
             cmd.arg("--auto-paste");
-        } else {
-            let is_main_visible = app
-                .get_webview_window("main")
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
-            if active_tab.as_deref() == Some("status") && is_main_visible {
-                cmd.arg("--show");
-            }
+        } else if should_show_ui_on_restart {
+            cmd.arg("--show");
         }
         cmd.current_dir(&parent_dir);
         cmd.stdin(std::process::Stdio::null());
@@ -843,13 +877,9 @@ pub fn apply_update_and_restart(
         }
     }
 
-    // 8. Clean teardown of current process
-    for (_label, window) in app.webview_windows() {
-        let _ = window.destroy();
-    }
-
-    app.exit(0);
-    std::process::exit(0);
+    // 7. Clean graceful teardown of current process (no Error 1412 on Chrome_WidgetWin_0)
+    graceful_teardown_and_exit(app);
+    Ok(())
 }
 
 
@@ -1099,129 +1129,6 @@ pub fn check_any_staged_update_helper() -> Option<StagedUpdateInfo> {
     }
     None
 }
-
-/// Starts the persistent background SSE update stream listener.
-/// Listens to GPHost edge broadcasts (https://gphost.eu.cc/api/v1/releases/cp/stream)
-/// so updates are pushed to every running tray instance with sub-second latency,
-/// eliminating the need for periodic client polling.
-pub fn start_release_stream_listener(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        run_release_stream_loop(app).await;
-    });
-}
-
-async fn run_release_stream_loop(app: tauri::AppHandle) {
-    use futures_util::StreamExt;
-
-    let mut backoff_secs = 5u64;
-    let client = reqwest::Client::builder()
-        .tcp_keepalive(Some(std::time::Duration::from_secs(45)))
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .build()
-        .unwrap_or_default();
-
-    loop {
-        let current_ver = resolve_current_version();
-        let stream_url = format!("{}/api/v1/releases/{}/stream", GPHOST_API_BASE, GPHOST_APP_SLUG);
-
-        let res_res = client
-            .get(&stream_url)
-            .header("Accept", "text/event-stream")
-            .header("Cache-Control", "no-cache")
-            .header("Last-Event-ID", &current_ver)
-            .header("User-Agent", format!("CP-Engine/{}", current_ver))
-            .send()
-            .await;
-
-        match res_res {
-            Ok(res) if res.status().is_success() => {
-                backoff_secs = 5;
-                let mut stream = res.bytes_stream();
-                let mut buffer = String::new();
-
-                while let Some(chunk_res) = stream.next().await {
-                    match chunk_res {
-                        Ok(chunk) => {
-                            if let Ok(text) = std::str::from_utf8(&chunk) {
-                                buffer.push_str(text);
-                                while let Some(pos) = buffer.find("\n\n") {
-                                    let message_block = buffer[..pos].to_string();
-                                    buffer = buffer[pos + 2..].to_string();
-                                    handle_sse_message(&app, &message_block, &current_ver).await;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            _ => {
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-                backoff_secs = (backoff_secs * 2).min(60);
-                continue;
-            }
-        }
-
-        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-    }
-}
-
-async fn handle_sse_message(app: &tauri::AppHandle, raw_msg: &str, current_ver: &str) {
-    let mut data_str = String::new();
-
-    for line in raw_msg.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("data:") {
-            if !data_str.is_empty() {
-                data_str.push('\n');
-            }
-            data_str.push_str(rest.trim());
-        }
-    }
-
-    if data_str.is_empty() {
-        return;
-    }
-
-    if let Ok(manifest) = serde_json::from_str::<ReleaseManifest>(&data_str) {
-        let incoming_ver = manifest.version.trim();
-        if !incoming_ver.is_empty() && is_newer_version(incoming_ver, current_ver) {
-            let _ = app.emit("ota-release-broadcast", &manifest);
-            crate::refresh_tray_menu(app);
-
-            // ScheduleMe 1:1 Parity: Never download in background while minimized in tray.
-            // Downloads strictly execute when UI window is open on screen.
-            let is_visible = app
-                .get_webview_window("main")
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
-
-            if is_visible {
-                if let Some(ref download_url) = manifest.url {
-                    let sig = manifest.signature.clone();
-                    let target_ver = manifest.version.clone();
-                    let app_clone = app.clone();
-                    let url_clone = download_url.clone();
-
-                    tauri::async_runtime::spawn(async move {
-                        let _ = download_verify_and_stage_update(
-                            &app_clone,
-                            &url_clone,
-                            sig.as_deref(),
-                            &target_ver,
-                        )
-                        .await;
-                    });
-                }
-            }
-        }
-    }
-}
-
-
 
 #[cfg(test)]
 mod tests {

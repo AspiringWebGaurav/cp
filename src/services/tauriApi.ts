@@ -3,22 +3,23 @@ import { emit } from '@tauri-apps/api/event';
 import type { SystemInfo, ClipboardFileInfo, ReleaseManifest, UpdateDownloadProgress, RestoredLifecycle, UpdateLifecycleState, ConflictAction, FileConflictInfo } from '../types';
 import { unpackOtaPayload } from './otaContainer';
 
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
 export const tauriApi = {
   getAppVersion: async (): Promise<string> => {
+    if (!isTauriRuntime()) return '0.0.1';
     return invoke<string>('get_app_version');
   },
 
   checkUpdate: async (currentVersion: string): Promise<ReleaseManifest | null> => {
-    try {
-      const invokePromise = invoke<ReleaseManifest | null>('check_update', { currentVersion });
-      const timeoutPromise = new Promise<null>((resolve) =>
-        setTimeout(() => resolve(null), 8000)
-      );
-      return await Promise.race([invokePromise, timeoutPromise]);
-    } catch (err) {
-      console.warn('[Update Check] IPC invoke fallback triggered:', err);
-      return null;
-    }
+    if (!isTauriRuntime()) return null;
+    const invokePromise = invoke<ReleaseManifest | null>('check_update', { currentVersion });
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Update check timed out')), 8000)
+    );
+    return await Promise.race([invokePromise, timeoutPromise]);
   },
 
   downloadAndInstallUpdate: async (

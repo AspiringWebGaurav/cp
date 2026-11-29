@@ -1317,7 +1317,6 @@ unsafe extern "system" fn window_tray_subclass(
         if msg == WM_WINDOWPOSCHANGING {
             let pos = &mut *(lparam as *mut WINDOWPOS);
             pos.flags |= SWP_NOMOVE;
-            return 0;
         }
     }
 
@@ -1334,9 +1333,6 @@ pub fn run() {
             // Start uninstaller lifecycle listener & attach global app handle for clean tray wipe
             uninstall_listener::set_uninstall_app_handle(app.handle().clone());
             uninstall_listener::start_uninstall_listener();
-
-            // Start real-time push update stream listener (sub-second edge release notifications)
-            ota::start_release_stream_listener(app.handle().clone());
 
             // Sweep and clean any orphaned/in-flight partial transfers from prior crashed runs
             engine::cleanup_all_in_flight_transfers();
@@ -1584,8 +1580,24 @@ pub fn run() {
                     a == "--autostart" || a == "--background" || a == "--silent" || a == "-b" || a == "--minimized"
                 });
 
-                let is_explicit_show = args.iter().any(|a| a == "--show" || a == "--landing");
-                let is_update_restart = !is_autostart && args.iter().any(|a| a == "--restarted" || a == "--update-restart");
+                let has_post_update_show = if !is_autostart && !has_pending_paste {
+                    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                        let flag = std::path::PathBuf::from(&local_app_data).join("CP").join("post_update_show.flag");
+                        if flag.exists() {
+                            let _ = std::fs::remove_file(&flag);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                let is_explicit_show = !is_autostart && (args.iter().any(|a| a == "--show" || a == "--landing") || has_post_update_show);
+                let is_update_restart = !is_autostart && (args.iter().any(|a| a == "--restarted" || a == "--update-restart") || has_post_update_show);
 
                 let is_first_install_flag = !is_autostart && !is_update_restart && args.iter().any(|a| a == "--first-install" || a == "--first-run");
                 let is_one_time_first_install = if is_autostart || is_update_restart {
@@ -1610,7 +1622,7 @@ pub fn run() {
                 // In background autostart: Keep windows strictly hidden and mount in system tray!
                 // Window opens strictly on explicit user action (e.g. clicking the tray icon),
                 // or just one time on first-install / after-install setup,
-                // or when an explicit show was requested.
+                // or after an explicit update restart / explicit show flag.
                 if is_autostart {
                     // Headless & Silent Autostart Standby Mode:
                     // 1. Both windows remain strictly hidden (visible: false in tauri.conf.json)
@@ -1642,10 +1654,10 @@ pub fn run() {
                     // notify_app_ready instantly reveals the window with ZERO blank/white flash!
                     SHOULD_SHOW_ON_READY.store(true, std::sync::atomic::Ordering::SeqCst);
 
-                    // Robust safety fallback: if notify_app_ready is ever delayed, reveal after 400ms
+                    // Robust safety fallback: if notify_app_ready is delayed, reveal cleanly after 900ms
                     let fallback_win = main_win.clone();
                     tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
                         if SHOULD_SHOW_ON_READY.load(std::sync::atomic::Ordering::SeqCst)
                             && !HAS_SHOWN_INITIAL_WINDOW.swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
