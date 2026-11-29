@@ -721,11 +721,25 @@ fn create_dynamic_tray_menu<M: tauri::Manager<R>, R: tauri::Runtime>(app: &M) ->
     Ok(menu)
 }
 
+pub fn format_cp_tray_tooltip() -> String {
+    let raw = ota::resolve_current_version();
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let ver = if trimmed.is_empty() { "0.0.1" } else { trimmed };
+    format!("CP V{}", ver)
+}
+
+pub fn refresh_tray_tooltip<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(tray) = app.tray_by_id("cp-tray") {
+        let _ = tray.set_tooltip(Some(&format_cp_tray_tooltip()));
+    }
+}
+
 pub fn refresh_tray_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(tray) = app.tray_by_id("cp-tray") {
         if let Ok(menu) = create_dynamic_tray_menu(app) {
             let _ = tray.set_menu(Some(menu));
         }
+        let _ = tray.set_tooltip(Some(&format_cp_tray_tooltip()));
     }
 }
 
@@ -1492,7 +1506,7 @@ pub fn run() {
                     .icon(tray_icon)
                     .menu(&menu)
                     .show_menu_on_left_click(false)
-                    .tooltip("CP (Copy/Paste Engine)")
+                    .tooltip(&format_cp_tray_tooltip())
                     .on_menu_event(|app, event| {
                         match event.id.as_ref() {
                             "show_console" => {
@@ -1529,6 +1543,9 @@ pub fn run() {
                     })
                     .on_tray_icon_event(|tray, event| {
                         match event {
+                            tauri::tray::TrayIconEvent::Enter { .. } => {
+                                refresh_tray_tooltip(tray.app_handle());
+                            }
                             tauri::tray::TrayIconEvent::Click {
                                 button: tauri::tray::MouseButton::Left,
                                 button_state: tauri::tray::MouseButtonState::Up,
