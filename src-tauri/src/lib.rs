@@ -6,6 +6,7 @@ pub mod autostart;
 pub mod resilience;
 pub mod power;
 pub mod remote_task;
+pub mod suite_tray_order;
 pub mod uninstall_listener;
 
 use hardware::{probe_system_info, record_completed_transfer, reset_real_stats, SystemInfo};
@@ -1498,6 +1499,11 @@ pub fn run() {
                 });
             }
 
+            let is_autostart_tray = std::env::args().any(|a| {
+                a == "--autostart" || a == "--background" || a == "--silent" || a == "-b" || a == "--minimized"
+            });
+            suite_tray_order::prepare_tray_mount_slot(suite_tray_order::SuiteApp::Cp, is_autostart_tray);
+
             // Meaningful & Dynamic System Tray Menu (No Exit Option)
             if let Ok(tray_icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
                 let menu = create_dynamic_tray_menu(app)?;
@@ -1572,6 +1578,7 @@ pub fn run() {
                     })
                     .build(app);
             }
+            suite_tray_order::finalize_tray_mount_slot(suite_tray_order::SuiteApp::Cp);
 
             // =========================================================================
             // Post-Setup Window Presentation & One-Time First-Install Landing UI
