@@ -657,7 +657,7 @@ export default function App() {
       progress: 0,
       speed: 'Starting...',
       bytesTransferred: '0 B',
-      totalBytes: target.formattedSize,
+      totalBytes: target.totalBytes > 0 ? target.formattedSize : 'Calculating...',
       eta: 'Calculating...',
       error: null,
     };
@@ -672,10 +672,8 @@ export default function App() {
 
     tauriApi.setUiMode('transfer').catch(() => {});
 
-    // 2. Guarantee painted frame before atomically configuring and showing native window
-    requestAnimationFrame(async () => {
-      await tauriApi.showTransferWindow().catch(() => {});
-    });
+    // 2. Reveal window immediately after flushSync (never wait on throttled hidden rAF)
+    void tauriApi.showTransferWindow().catch(() => {});
 
     try {
       for (let i = startIndex; i < target.filePaths.length; i++) {

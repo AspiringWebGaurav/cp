@@ -1378,9 +1378,8 @@ pub fn read_windows_clipboard_files() -> Option<ClipboardFileInfo> {
                 if let Ok(meta) = fs::metadata(&p) {
                     if meta.is_file() {
                         total_bytes += meta.len();
-                    } else if meta.is_dir() {
-                        total_bytes += calculate_path_size(&p);
                     }
+                    // Skip recursive folder walk on clipboard inspection so paste prompt opens instantaneously
                     file_paths.push(path_str);
                 }
             }

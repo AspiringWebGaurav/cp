@@ -47,8 +47,11 @@ fn get_remote_task_status() -> Option<remote_task::RemoteTaskRecord> {
 }
 
 #[tauri::command]
-fn get_clipboard_files() -> Option<ClipboardFileInfo> {
-    inspect_clipboard_files()
+async fn get_clipboard_files() -> Option<ClipboardFileInfo> {
+    tauri::async_runtime::spawn_blocking(inspect_clipboard_files)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]
@@ -123,7 +126,6 @@ pub fn format_task_tray_tooltip(pct: f64, speed: &str, file_name: &str, is_pause
 }
 
 pub fn restore_and_focus_window(win: &tauri::WebviewWindow) {
-    let _ = win.unminimize();
     let _ = win.show();
     let _ = win.set_focus();
 
@@ -131,7 +133,7 @@ pub fn restore_and_focus_window(win: &tauri::WebviewWindow) {
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             ShowWindow, SetForegroundWindow, BringWindowToTop, SetWindowPos,
-            GetForegroundWindow, GetWindowThreadProcessId,
+            GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
             SW_RESTORE, SW_SHOW, HWND_TOPMOST, HWND_NOTOPMOST,
             SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
         };
@@ -140,9 +142,12 @@ pub fn restore_and_focus_window(win: &tauri::WebviewWindow) {
         if let Ok(hwnd) = win.hwnd() {
             let hwnd_val = hwnd.0 as _;
             
-            // 1. Force restore & show
-            ShowWindow(hwnd_val, SW_RESTORE);
-            ShowWindow(hwnd_val, SW_SHOW);
+            // 1. Restore only if minimized; avoid SW_RESTORE shake on frameless windows
+            if IsIconic(hwnd_val) != 0 {
+                ShowWindow(hwnd_val, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd_val, SW_SHOW);
+            }
 
             // 2. Bypass Windows Foreground Lockout via thread attachment
             let fore_hwnd = GetForegroundWindow();
